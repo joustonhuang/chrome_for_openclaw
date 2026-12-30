@@ -5,7 +5,7 @@
 #   bash chrome_for_openclaw.sh              # Launch Chrome in CDP debug mode (default)
 #   bash chrome_for_openclaw.sh --install    # One-time system setup (Chrome + XRDP + XFCE)
 #   bash chrome_for_openclaw.sh --status     # Print Chrome session info (if already running)
-#   bash chrome_for_openclaw.sh --restart    # Kill all Chrome processes and relaunch
+#   bash chrome_for_openclaw.sh --restart    # Stop only Chrome matching the configured profile and port, then relaunch
 #   bash chrome_for_openclaw.sh --reinstall  # Uninstall everything, then run --install
 #   bash chrome_for_openclaw.sh --uninstall  # Undo all changes made by --install
 #
@@ -200,6 +200,28 @@ pick_display() {
   return 1
 }
 
+managed_chrome_pid() {
+  local pid="$1" arg profile=0 port=0
+  [[ -O "/proc/$pid" && "/proc/$pid/exe" -ef "$CHROME_BIN" ]] || return 1
+  local -a argv
+  mapfile -d '' -t argv < "/proc/$pid/cmdline" 2>/dev/null || return 1
+  for arg in "${argv[@]}"; do
+    case "$arg" in
+      "--user-data-dir=$USER_DATA_DIR") profile=1 ;;
+      "--remote-debugging-port=$DEBUG_PORT") port=1 ;;
+      --type=*) return 1 ;;
+    esac
+  done
+  (( profile && port ))
+}
+
+managed_chrome_pids() {
+  local pid
+  while IFS= read -r pid; do
+    if managed_chrome_pid "$pid"; then printf '%s\n' "$pid"; fi
+  done < <(pgrep -u "$EUID" -x chrome || true)
+}
+
 do_launch_chrome() {
   if ! chrome_is_installed; then
     echo "ERROR: Chrome binary not found or not executable: $CHROME_BIN" >&2
@@ -224,35 +246,33 @@ do_launch_chrome() {
   echo "    START_URL=$START_URL"
   echo "    DISPLAY=$selected_display"
 
-  echo "==> Stopping existing Chrome processes"
-  local patterns=(
-    '^/opt/google/chrome/chrome($| )'
-    '^/opt/google/chrome/chrome_crashpad_handler($| )'
-  )
-  for pattern in "${patterns[@]}"; do
-    pkill -f "$pattern" 2>/dev/null || true
-  done
-  sleep "$KILL_WAIT_SECS"
-
-  local leftover=0
-  for pattern in "${patterns[@]}"; do
-    if pgrep -f "$pattern" >/dev/null 2>&1; then
-      leftover=1
-      break
+  # Match the current user's main Chrome process and both exact arguments.
+  local pid
+  local -a matching=()
+  mapfile -t matching < <(managed_chrome_pids)
+  if (( ${#matching[@]} )); then
+    if [[ "$MODE" != --restart ]]; then
+      echo 'ERROR: Configured Chrome is already running; use --status or explicitly --restart.' >&2
+      exit 1
     fi
-  done
-  if [ "$leftover" -eq 1 ]; then
-    echo "==> Some Chrome processes still alive; sending SIGKILL"
-    for pattern in "${patterns[@]}"; do
-      pkill -9 -f "$pattern" 2>/dev/null || true
+    echo "==> Stopping Chrome only for the configured user data directory and port"
+    for pid in "${matching[@]}"; do
+      if managed_chrome_pid "$pid"; then
+        kill -- "$pid"
+      fi
     done
-    sleep 1
+    sleep "$KILL_WAIT_SECS"
+    if [[ -n "$(managed_chrome_pids)" ]]; then
+      echo 'ERROR: Configured Chrome is still running; close it manually. No forced shutdown.' >&2
+      exit 1
+    fi
   fi
 
   mkdir -p "$USER_DATA_DIR"
 
   echo "==> Starting Chrome in debug mode"
   DISPLAY="$selected_display" nohup "$CHROME_BIN" \
+    --remote-debugging-address=127.0.0.1 \
     --remote-debugging-port="$DEBUG_PORT" \
     --user-data-dir="$USER_DATA_DIR" \
     --no-first-run \
@@ -320,7 +340,7 @@ case "$MODE" in
 
   --status)
     echo "==> chrome_for_openclaw: checking Chrome session status"
-    _pid=$(pgrep -f "chrome.*--remote-debugging-port=${DEBUG_PORT}" 2>/dev/null | head -1 || true)
+    _pid=$(managed_chrome_pids | sed -n '1p')
     if [ -n "$_pid" ] && curl -fsS "http://127.0.0.1:${DEBUG_PORT}/json/version" >"$DEVTOOLS_INFO" 2>/dev/null; then
       _status="running"
       _cdp_ok="yes"

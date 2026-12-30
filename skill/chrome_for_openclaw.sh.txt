@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Launch an isolated local Chrome instance. No installation or process shutdown.
+set -euo pipefail
+umask 077
+
+case "${1:-}" in
+  --help|-h)
+    printf '%s\n' 'Run from a Linux graphical session:' \
+      '  bash ./chrome_for_openclaw.sh.txt --approved' \
+      'Optional: DEBUG_PORT (default 9222). Chrome opens about:blank.'
+    exit 0 ;;
+  --approved) [[ $# == 1 ]] || exit 64 ;;
+  *) echo 'Review this file and obtain approval before running with --approved.' >&2; exit 64 ;;
+esac
+
+(( EUID != 0 )) || { echo 'Run as your desktop user, not as root.' >&2; exit 1; }
+[[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || { echo 'A graphical session is required.' >&2; exit 1; }
+port="${DEBUG_PORT:-9222}"
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port >= 1024 && port <= 65535 )) ||
+  { echo 'DEBUG_PORT must be an integer from 1024 through 65535.' >&2; exit 64; }
+for bin in google-chrome curl flock python3 nohup; do
+  command -v "$bin" >/dev/null || { echo "Missing host prerequisite: $bin" >&2; exit 1; }
+done
+
+state="${XDG_STATE_HOME:-$HOME/.local/state}/chrome-for-openclaw"
+profile="$state/profile"
+mkdir -p -- "$state"
+[[ -O "$state" && ! -L "$state" ]] || { echo 'Unexpected state directory.' >&2; exit 1; }
+chmod 700 -- "$state"
+exec 9>"$state/launcher.lock"
+flock -n 9 || { echo 'Another launch is already in progress.' >&2; exit 1; }
+[[ ! -L "$profile" ]] || { echo 'Refusing a symlinked Chrome profile.' >&2; exit 1; }
+[[ ! -e "$profile/SingletonLock" && ! -L "$profile/SingletonLock" ]] ||
+  { echo 'Profile is in use or has a leftover Chrome lock. Check it manually; nothing was stopped.' >&2; exit 1; }
+
+python3 - "$port" <<'PY'
+import socket, sys
+with socket.socket() as s:
+    try:
+        s.bind(('127.0.0.1', int(sys.argv[1])))
+    except OSError:
+        sys.exit('The loopback port is unavailable. Nothing was stopped; choose another port.')
+PY
+
+mkdir -p -- "$profile"
+nohup google-chrome --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="$port" --user-data-dir="$profile" \
+  --no-first-run --no-default-browser-check about:blank \
+  9>&- </dev/null >"$state/chrome.log" 2>&1 &
+pid=$!
+endpoint="http://127.0.0.1:$port/json/version"
+for _ in {1..30}; do
+  kill -0 "$pid" 2>/dev/null || break
+  if curl --noproxy '*' --fail --silent --max-time 1 "$endpoint" |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); assert str(d.get("Browser","")).startswith("Chrome/"); assert d["webSocketDebuggerUrl"].startswith(sys.argv[1])' "ws://127.0.0.1:$port/devtools/browser/" 2>/dev/null; then
+    printf 'Chrome CDP ready: %s\nProfile: %s\n' "$endpoint" "$profile"
+    exit 0
+  fi
+  sleep 0.5
+done
+printf 'Could not verify Chrome CDP. Review %s; nothing was stopped.\n' "$state/chrome.log" >&2
+exit 1
